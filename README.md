@@ -70,6 +70,32 @@ Traces appear in Langfuse → **Tracing** within seconds of each request.
 
 ---
 
+### Process Graph (Neo4j, optional)
+
+ReqPal can map a business process from a BPMN 2.0 file into a Neo4j graph, so requirements, user stories and regulations can later be linked to the process steps they affect.
+
+```
+(:Participant)-[:OWNS]->(:Process)-[:HAS_STEP]->(:Step:Task|:Step:Gateway|:Step:Event)
+(:Step)-[:NEXT {condition}]->(:Step)          sequence flow
+(:Step)-[:SENDS_MESSAGE {name}]->(:Step)      message flow between participants
+```
+
+```bash
+cp .env.example .env                 # NEO4J_* settings are already filled in
+docker compose up -d neo4j           # Neo4j 5 + APOC + GDS, Browser at http://localhost:7474
+python -m backend.graph.cli import tests/data/onboarding.bpmn --project-id 1
+```
+
+The CLI prints every start-to-end path and each handoff between participants. In the app:
+
+| Endpoint | What it does |
+|---|---|
+| `POST /api/projects/{id}/process/import` | Upload a `.bpmn` file and (re)build the project's process graph |
+| `GET /api/projects/{id}/process` | Nodes, edges, start-to-end paths and handoffs |
+| `DELETE /api/projects/{id}/process` | Remove the project's process graph |
+
+Without `NEO4J_URI` the rest of ReqPal works as before and these endpoints return 503. Tests: `pytest tests` (graph tests run when `NEO4J_URI` is set).
+
 ### LLM Providers (cascading fallback)
 
 | Priority | Provider | Config |

@@ -48,6 +48,9 @@ from models import (
 from storage import storage
 from backend.services.rag_service import rag_service
 from backend.services.llm_router import LLMRouter
+from backend.graph import neo4j_client
+from backend.graph.bpmn_parser import parse_bpmn
+from backend.graph import process_graph
 from backend.services.rag_llm_prompts import (
     QUERY_REWRITE_SYSTEM,
     ANSWER_SYSTEM,
@@ -71,6 +74,7 @@ async def lifespan(app):
     except Exception as e:
         print(f"[startup] LLM warmup skipped: {e}")
     yield
+    neo4j_client.close()
 
 app = FastAPI(title="ReqPal", version="1.0.0", lifespan=lifespan)
 
@@ -169,6 +173,7 @@ async def health():
             "QWEN_MODEL": (os.getenv("QWEN_MODEL") or "Qwen/Qwen2.5-7B-Instruct").strip(),
         },
         "router": (r.providers_status() if r else {"configured": [], "models": {}}),
+        "neo4j": neo4j_client.status(),
     }
 
 @app.get("/providers-status")
@@ -233,8 +238,61 @@ async def delete_project(project_id: int):
     storage.delete_stakeholder_requirements_by_project(project_id)
     storage.delete_stakeholders_by_project(project_id)
 
+    driver = neo4j_client.get_driver()
+    if driver is not None:
+        try:
+            process_graph.delete_project_graph(driver, project_id)
+        except Exception as e:
+            print(f"[neo4j] could not delete process graph for project {project_id}: {e}")
+
     storage.delete_project(project_id)
     return {"ok": True, "deleted_project_id": project_id, "deleted_documents": len(docs)}
+
+
+# ----------------------------
+# Process graph (Neo4j, optional)
+# ----------------------------
+
+MAX_BPMN_BYTES = 5 * 1024 * 1024
+
+def _graph_driver_or_503():
+    driver = neo4j_client.get_driver()
+    if driver is None:
+        raise HTTPException(503, "Process graph is off: set NEO4J_URI (see docker-compose.yml)")
+    return driver
+
+@app.post("/api/projects/{project_id}/process/import")
+async def import_process(project_id: int, file: UploadFile = File(...)):
+    """Upload a BPMN 2.0 file and (re)build the project's process graph from it."""
+    _project_or_404(project_id)
+    driver = _graph_driver_or_503()
+    content = await file.read(MAX_BPMN_BYTES + 1)
+    if len(content) > MAX_BPMN_BYTES:
+        raise HTTPException(413, "BPMN file is larger than 5 MB")
+    try:
+        model = parse_bpmn(content)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    counts = process_graph.import_model(driver, model, project_id, file.filename or "")
+    return {"ok": True, "project_id": project_id, "source": file.filename, **counts}
+
+@app.get("/api/projects/{project_id}/process")
+async def get_process(project_id: int):
+    """Process map as nodes and edges, plus start-to-end paths and cross-participant handoffs."""
+    _project_or_404(project_id)
+    driver = _graph_driver_or_503()
+    graph = process_graph.get_process_graph(driver, project_id)
+    return {
+        **graph,
+        "paths": process_graph.get_paths(driver, project_id),
+        "handoffs": process_graph.get_handoffs(driver, project_id),
+    }
+
+@app.delete("/api/projects/{project_id}/process")
+async def delete_process(project_id: int):
+    _project_or_404(project_id)
+    driver = _graph_driver_or_503()
+    return {"ok": True, "nodes_deleted": process_graph.delete_project_graph(driver, project_id)}
 
 
 # ----------------------------

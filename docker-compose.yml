@@ -1,0 +1,51 @@
+# Local stack: ReqPal + Neo4j (process graph).
+#
+#   cp .env.example .env    # add GROQ_API_KEY, optionally change NEO4J_PASSWORD
+#   docker compose up -d neo4j          # just the graph, run ReqPal with uvicorn
+#   docker compose up --build           # everything
+#
+# Neo4j Browser: http://localhost:7474  (user neo4j, password from NEO4J_PASSWORD)
+
+services:
+  neo4j:
+    image: neo4j:5-community
+    environment:
+      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:-reqpal-dev-password}
+      # APOC for utilities, GDS for the bottleneck analysis in a later step.
+      # Both are downloaded on first start, so the first boot needs internet.
+      NEO4J_PLUGINS: '["apoc", "graph-data-science"]'
+      NEO4J_dbms_security_procedures_unrestricted: apoc.*,gds.*
+      NEO4J_server_memory_heap_max__size: 1G
+    ports:
+      - "7474:7474"   # Browser
+      - "7687:7687"   # Bolt
+    volumes:
+      - neo4j-data:/data
+      - neo4j-plugins:/plugins
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:7474 >/dev/null || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  reqpal:
+    build: .
+    ports:
+      - "8001:8001"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      NEO4J_URI: bolt://neo4j:7687
+      NEO4J_USER: neo4j
+      NEO4J_PASSWORD: ${NEO4J_PASSWORD:-reqpal-dev-password}
+    volumes:
+      - ./storage:/app/storage
+      - ./uploads:/app/uploads
+    depends_on:
+      neo4j:
+        condition: service_healthy
+
+volumes:
+  neo4j-data:
+  neo4j-plugins:
